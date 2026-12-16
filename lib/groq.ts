@@ -1,4 +1,5 @@
 import Groq from "groq-sdk";
+import { pickFallbackDeckForTheme } from "@/lib/game-themes";
 
 const groq = process.env.GROQ_API_KEY
   ? new Groq({ apiKey: process.env.GROQ_API_KEY })
@@ -102,42 +103,6 @@ function invalidateModelCache(): void {
   cachedModelsAt = 0;
 }
 
-const PALAVRAS_NATAL = [
-  "Papai Noel",
-  "Panetone",
-  "Rena",
-  "Chaminé",
-  "Presente",
-  "Árvore de Natal",
-  "Polo Norte",
-  "Trenó",
-  "Guirlanda",
-  "Amigo secreto",
-  "Visco",
-  "Ceia",
-  "Presépio",
-  "Estrela de Belém",
-  "Boneco de neve",
-];
-
-const PALAVRAS_GENERICAS = [
-  "Cachorro-quente",
-  "Praia",
-  "Metrô",
-  "Cinema",
-  "Biblioteca",
-  "Skate",
-  "Futebol",
-  "Violão",
-  "Pizza",
-  "Parque",
-  "Museu",
-  "Karaokê",
-  "Picnic",
-  "Haltere",
-  "Bicicleta",
-];
-
 function getGroqErrorCode(error: unknown): string | undefined {
   if (!error || typeof error !== "object") return undefined;
   const err = error as {
@@ -164,23 +129,14 @@ function shouldTryNextModel(error: unknown): boolean {
   return getGroqErrorCode(error) === "json_validate_failed";
 }
 
-function pickFallbackDeck(theme: string): string[] {
-  const normalized = theme.toLowerCase();
-  if (/natal|christmas|dezembro|papai noel|noel/.test(normalized)) {
-    return PALAVRAS_NATAL;
-  }
-  return PALAVRAS_GENERICAS;
-}
-
 function pickFallbackSecretWord(
   theme: string,
   forbiddenWords: string[]
 ): { secret_word: string; category: string } {
   const forbidden = new Set(forbiddenWords.map((w) => w.toLowerCase()));
-  const deck = pickFallbackDeck(theme).filter(
-    (word) => !forbidden.has(word.toLowerCase())
-  );
-  const pool = deck.length > 0 ? deck : pickFallbackDeck(theme);
+  const baseDeck = pickFallbackDeckForTheme(theme);
+  const deck = baseDeck.filter((word) => !forbidden.has(word.toLowerCase()));
+  const pool = deck.length > 0 ? deck : baseDeck;
   const secret_word = pool[Math.floor(Math.random() * pool.length)];
   return {
     secret_word,

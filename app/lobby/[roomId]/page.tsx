@@ -12,6 +12,7 @@ import { Copy, Clock, X, LogOut, QrCode } from "lucide-react";
 import QRCodeSVG from "react-qr-code";
 import { useGameStore } from "@/lib/store";
 import { startGame, removePlayer, sendHeartbeat } from "@/app/actions/game";
+import { DEFAULT_GAME_THEMES, resolveGameTheme } from "@/lib/game-themes";
 
 export default function LobbyPage() {
   const params = useParams();
@@ -206,8 +207,13 @@ export default function LobbyPage() {
   };
 
   const handleStartGame = async () => {
-    if (!theme.trim()) return;
-    
+    const { theme: effectiveTheme, usedDefault } = resolveGameTheme(theme);
+    if (usedDefault) {
+      setTheme(effectiveTheme);
+      setToastMessage(`Tema não informado — sorteamos: "${effectiveTheme}"`);
+      setShowToast(true);
+    }
+
     // Validação: não permitir mais impostores do que jogadores - 1
     const maxImpostors = players.length - 1;
     if (numImpostors > maxImpostors) {
@@ -218,7 +224,7 @@ export default function LobbyPage() {
     
     setIsStarting(true);
     try {
-      await startGame(roomId, theme, numImpostors, maxGuesses);
+      await startGame(roomId, effectiveTheme, numImpostors, maxGuesses);
       // Não resetar isStarting aqui - o useEffect vai redirecionar quando status mudar
     } catch (error: any) {
       console.error("Erro ao iniciar jogo:", error);
@@ -433,22 +439,25 @@ export default function LobbyPage() {
             <CardHeader>
               <CardTitle className="text-white">Configurar Jogo</CardTitle>
               <CardDescription className="text-gray-400">
-                Digite o tema para o jogo (ex: &quot;Séries dos anos 90&quot;)
+                Digite um tema ou deixe em branco — sorteamos um tema sugerido automaticamente
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <Input
                 type="text"
-                placeholder="Tema do jogo"
+                placeholder="Ex.: Séries dos anos 90 (opcional)"
                 value={theme}
                 onChange={(e) => setTheme(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && theme.trim() && players.length >= 3) {
+                  if (e.key === "Enter" && players.length >= 3 && !isStarting) {
                     handleStartGame();
                   }
                 }}
                 className="bg-black border-gray-700 text-white placeholder:text-gray-500"
               />
+              <p className="text-xs text-gray-500">
+                Vazio? Usamos um destes: {DEFAULT_GAME_THEMES.slice(0, 3).join(", ")}…
+              </p>
               
               {/* Seletor de Número de Impostores */}
               <div className="space-y-2">

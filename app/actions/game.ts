@@ -4,9 +4,11 @@ import { redirect } from "next/navigation";
 import { doc, updateDoc, getDoc, runTransaction } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { generateSecretWord } from "@/lib/groq";
+import { resolveGameTheme } from "@/lib/game-themes";
 
 export async function startGame(roomId: string, theme: string, numImpostors: number = 1, maxGuesses: number = 1) {
   try {
+    const { theme: gameTheme } = resolveGameTheme(theme);
     const roomRef = doc(db, "rooms", roomId);
     const roomSnap = await getDoc(roomRef);
 
@@ -63,7 +65,7 @@ export async function startGame(roomId: string, theme: string, numImpostors: num
     const maxAttempts = 3;
     
     do {
-      const result = await generateSecretWord(theme, usedWords);
+      const result = await generateSecretWord(gameTheme, usedWords);
       secret_word = result.secret_word;
       category = result.category;
       attempts++;
@@ -75,7 +77,7 @@ export async function startGame(roomId: string, theme: string, numImpostors: num
           // Se esgotou tentativas, limpar histórico e tentar uma última vez
           console.log(`[WORD VALIDATION] Esgotadas tentativas. Limpando histórico e tentando novamente.`);
           usedWords = [];
-          const finalResult = await generateSecretWord(theme, []);
+          const finalResult = await generateSecretWord(gameTheme, []);
           secret_word = finalResult.secret_word;
           category = finalResult.category;
           break;
@@ -188,7 +190,7 @@ export async function startGame(roomId: string, theme: string, numImpostors: num
     await updateDoc(roomRef, {
       gameStarted: true,
       status: "playing",
-      theme,
+      theme: gameTheme,
       secretWord: secret_word,
       category,
       numImpostors,
