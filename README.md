@@ -46,7 +46,8 @@ O jogo utiliza **IA (Groq API)** para gerar palavras secretas dinâmicas baseada
 
 ### **IA & APIs**
 - **Groq SDK 0.5** (API de IA para geração de palavras)
-- **Modelo**: `llama-3.3-70b-versatile` (Temperature: 0.6)
+- **Modelo**: escolhido automaticamente via API Groq `/models` (preferência por `openai/gpt-oss-20b`; override opcional `GROQ_MODEL`)
+- **Contingência**: tenta outros modelos da conta; se tudo falhar, palavras de reserva locais
 
 ### **Gerenciamento de Estado**
 - **Zustand 4.5** (State management global)
@@ -214,7 +215,8 @@ O jogo implementa um sistema inteligente para evitar repetições:
 - **Evitação de Repetição**: Sistema evita palavras já usadas
 - **Validação Múltipla**: Tenta até 3 vezes para garantir palavra única
 - **Deck Reset**: Limpa histórico após 50 palavras para permitir reutilização
-- **Modelo Avançado**: Usa `llama-3.3-70b-versatile` com temperature 0.6
+- **Modelo**: resolução automática na Groq (cache ~6h); `GROQ_MODEL` só se quiser forçar um ID
+- **Fallback**: outros modelos da conta + palavras pré-definidas se a API falhar
 
 ---
 
@@ -246,6 +248,8 @@ Crie um arquivo `.env.local` na raiz do projeto:
 ```env
 # Groq API
 GROQ_API_KEY=sua_chave_groq_aqui
+# Opcional — forçar um modelo (senão o app escolhe via API /models)
+# GROQ_MODEL=openai/gpt-oss-20b
 
 # Firebase
 NEXT_PUBLIC_FIREBASE_API_KEY=sua_api_key
@@ -387,7 +391,7 @@ impostor/
 
 ## 🤖 Sistema de IA
 
-O jogo utiliza a **Groq API** com o modelo `llama-3.3-70b-versatile` para gerar palavras secretas dinâmicas.
+O jogo utiliza a **Groq API** com **seleção automática de modelo** (lista `/models` da sua chave) para gerar palavras secretas dinâmicas, com fallback local se a API falhar.
 
 ### **Como Funciona**
 
@@ -399,7 +403,7 @@ O jogo utiliza a **Groq API** com o modelo `llama-3.3-70b-versatile` para gerar 
 
 ### **Configurações da IA**
 
-- **Modelo**: `llama-3.3-70b-versatile`
+- **Modelo**: automático (override opcional `GROQ_MODEL`)
 - **Temperature**: `0.6` (balance entre criatividade e precisão)
 - **Max Tokens**: `200`
 - **Response Format**: `JSON` (`{ "secret_word": "...", "category": "..." }`)
