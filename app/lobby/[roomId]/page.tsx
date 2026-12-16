@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { doc, onSnapshot, setDoc, updateDoc, getDoc, serverTimestamp } from "firebase/firestore";
+import { doc, onSnapshot, setDoc, getDoc, serverTimestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,7 +11,7 @@ import { Toast } from "@/components/ui/toast";
 import { Copy, Clock, X, LogOut, QrCode } from "lucide-react";
 import QRCodeSVG from "react-qr-code";
 import { useGameStore } from "@/lib/store";
-import { startGame, removePlayer, sendHeartbeat } from "@/app/actions/game";
+import { startGame, removePlayer, sendHeartbeat, joinRoom } from "@/app/actions/game";
 import { DEFAULT_GAME_THEMES, resolveGameTheme } from "@/lib/game-themes";
 
 export default function LobbyPage() {
@@ -60,6 +60,8 @@ export default function LobbyPage() {
           players: [],
           gameStarted: false,
           status: "waiting",
+          roundId: null,
+          impostorIds: null,
           usedWords: [],
         });
       }
@@ -154,9 +156,9 @@ export default function LobbyPage() {
     };
   }, [roomId, router, setRoomId, setCurrentPlayer, setStoreTheme]);
 
-  // Sistema de Heartbeat - Enviar a cada 5 segundos
+  // Heartbeat a cada 5s — pausado durante o sorteio (isStarting) para não correr com startGame
   useEffect(() => {
-    if (!currentPlayerId || !hasJoined) return;
+    if (!currentPlayerId || !hasJoined || isStarting) return;
 
     const heartbeatInterval = setInterval(async () => {
       try {
@@ -164,46 +166,29 @@ export default function LobbyPage() {
       } catch (error) {
         console.error("Erro ao enviar heartbeat:", error);
       }
-    }, 5000); // 5 segundos
+    }, 5000);
 
     return () => clearInterval(heartbeatInterval);
-  }, [roomId, currentPlayerId, hasJoined]);
+  }, [roomId, currentPlayerId, hasJoined, isStarting]);
 
   const handleJoin = async () => {
     if (!playerName.trim()) return;
 
     const playerId = `player_${Date.now()}`;
     localStorage.setItem(`player_${roomId}`, playerId);
+    setCurrentPlayerId(playerId);
 
-    const roomRef = doc(db, "rooms", roomId);
-    const roomSnap = await getDoc(roomRef);
-    const now = Date.now();
-    
-    if (!roomSnap.exists()) {
-      // Criar sala
-        await setDoc(roomRef, {
-          id: roomId,
-          players: [{ id: playerId, name: playerName, isHost: true, lastHeartbeat: now }],
-          hostId: playerId,
-          gameStarted: false,
-          status: "waiting",
-          usedWords: [],
-          createdAt: serverTimestamp(),
-        });
-      setIsHost(true);
-    } else {
-      // Adicionar jogador
-      const currentPlayers = roomSnap.data()?.players || [];
-      const isFirstPlayer = currentPlayers.length === 0;
-      
-      await updateDoc(roomRef, {
-        players: [...currentPlayers, { id: playerId, name: playerName, isHost: isFirstPlayer, lastHeartbeat: now }],
-        hostId: isFirstPlayer ? playerId : roomSnap.data()?.hostId,
-      });
-      setIsHost(isFirstPlayer);
+    try {
+      const result = await joinRoom(roomId, playerId, playerName.trim());
+      setIsHost(!!result.isHost);
+      setHasJoined(true);
+    } catch (error: any) {
+      console.error("Erro ao entrar na sala:", error);
+      localStorage.removeItem(`player_${roomId}`);
+      setCurrentPlayerId(null);
+      setToastMessage(error.message || "Erro ao entrar na sala");
+      setShowToast(true);
     }
-
-    setHasJoined(true);
   };
 
   const handleStartGame = async () => {

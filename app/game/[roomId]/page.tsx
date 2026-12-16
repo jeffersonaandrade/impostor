@@ -11,6 +11,11 @@ import { AlertTriangle, LogOut, Users, Vote } from "lucide-react";
 import { useGameStore } from "@/lib/store";
 import { resetGame, removePlayer, sendHeartbeat } from "@/app/actions/game";
 import { requestVote, submitVote, forceEndVoting } from "@/app/actions/voting";
+import {
+  getAssignedImpostors,
+  isRoundAssignmentHealthy,
+  resolvePlayerRole,
+} from "@/lib/player-roles";
 import { Trash2 } from "lucide-react";
 import Image from "next/image";
 
@@ -130,23 +135,41 @@ export default function GamePage() {
     };
   }, [roomId, router, setStorePlayer, setSecretWord, setCategory, setTheme]);
 
-  // Sistema de Heartbeat - Enviar a cada 5 segundos
+  // Heartbeat com roundId da rodada atual (ignora writes atrasados após reset)
   useEffect(() => {
     const playerId = localStorage.getItem(`player_${roomId}`);
     if (!playerId || !currentPlayer) return;
 
+    const roundId = gameData?.roundId ?? null;
     const heartbeatInterval = setInterval(async () => {
       try {
-        await sendHeartbeat(roomId, playerId);
+        await sendHeartbeat(roomId, playerId, roundId);
       } catch (error) {
         console.error("Erro ao enviar heartbeat:", error);
       }
-    }, 5000); // 5 segundos
+    }, 5000);
 
     return () => clearInterval(heartbeatInterval);
-  }, [roomId, currentPlayer]);
+  }, [roomId, currentPlayer, gameData?.roundId]);
+
+  const playerIdForRole = typeof window !== "undefined"
+    ? localStorage.getItem(`player_${roomId}`)
+    : null;
+  const resolvedRole = gameData && playerIdForRole
+    ? resolvePlayerRole(playerIdForRole, gameData)
+    : null;
+  const assignmentHealthy = gameData ? isRoundAssignmentHealthy(gameData) : false;
 
   const handleReveal = () => {
+    if (!assignmentHealthy || resolvedRole === null) {
+      setToastMessage(
+        assignmentHealthy
+          ? "Aguardando sincronização do seu papel…"
+          : "Partida inválida: quantidade de impostores inconsistente. Peça ao host para reiniciar."
+      );
+      setShowToast(true);
+      return;
+    }
     setRevealed(true);
   };
 
@@ -321,22 +344,23 @@ export default function GamePage() {
 
   // Tela de Fim de Jogo
   if (gameStatus === "finished") {
-    // Recuperar nomes dos impostores
     const players = gameData?.players || [];
-    const impostors = players.filter((p: any) => p.role === "impostor");
-    
-    // Formatar nomes dos impostores
+    const impostorIdSet = new Set(getAssignedImpostors(gameData || {}));
+    const impostors = players.filter((p: any) => impostorIdSet.has(p.id));
+
     let impostorsNames = "";
     const isPlural = impostors.length > 1;
-    
+
     if (impostors.length === 1) {
       impostorsNames = impostors[0].name;
     } else if (impostors.length === 2) {
       impostorsNames = `${impostors[0].name} e ${impostors[1].name}`;
-    } else {
+    } else if (impostors.length > 2) {
       const names = impostors.map((p: any) => p.name);
       const last = names.pop();
       impostorsNames = `${names.join(", ")} e ${last}`;
+    } else {
+      impostorsNames = "Os impostores";
     }
 
     return (
@@ -566,12 +590,27 @@ export default function GamePage() {
           <CardContent className="text-center">
             <div className="space-y-4">
               <div className="text-6xl mb-4">🃏</div>
-              <p className="text-white text-xl font-semibold">
-                Clique para revelar sua carta
-              </p>
-              <p className="text-gray-500 text-sm">
-                Sua identidade será revelada
-              </p>
+              {!assignmentHealthy || resolvedRole === null ? (
+                <>
+                  <p className="text-white text-xl font-semibold">
+                    Sincronizando papéis…
+                  </p>
+                  <p className="text-gray-500 text-sm">
+                    {!assignmentHealthy
+                      ? "Atribuição de impostores inconsistente. Peça ao host para reiniciar."
+                      : "Aguarde a confirmação do seu papel antes de revelar."}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-white text-xl font-semibold">
+                    Clique para revelar sua carta
+                  </p>
+                  <p className="text-gray-500 text-sm">
+                    Sua identidade será revelada
+                  </p>
+                </>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -588,14 +627,14 @@ export default function GamePage() {
                   Ordem de Dicas Sugerida
                 </h3>
                 <div className="flex flex-wrap items-center justify-center gap-1 md:gap-2 text-xs md:text-sm">
-                  {gameData.turnOrder.map((playerId: string, index: number) => {
-                    const player = gameData.players?.find((p: any) => p.id === playerId);
+                  {gameData.turnOrder.map((turnPlayerId: string, index: number) => {
+                    const player = gameData.players?.find((p: any) => p.id === turnPlayerId);
                     if (!player) return null;
                     
                     const currentPlayerId = localStorage.getItem(`player_${roomId}`);
-                    const isDead = deadPlayerIds.includes(playerId);
-                    const isYou = playerId === currentPlayerId;
-                    const canRemove = isHost && playerId !== currentPlayerId;
+                    const isDead = deadPlayerIds.includes(turnPlayerId);
+                    const isYou = turnPlayerId === currentPlayerId;
+                    const canRemove = isHost && turnPlayerId !== currentPlayerId;
                     
                     const handleRemovePlayer = async () => {
                       if (!confirm(`Tem certeza que deseja remover ${player.name}?`)) {
@@ -603,7 +642,7 @@ export default function GamePage() {
                       }
                       
                       try {
-                        await removePlayer(roomId, playerId);
+                        await removePlayer(roomId, turnPlayerId);
                         setToastMessage(`${player.name} foi removido da sala`);
                         setShowToast(true);
                       } catch (error: any) {
@@ -613,7 +652,7 @@ export default function GamePage() {
                     };
                     
                     return (
-                      <span key={playerId} className="flex items-center gap-1">
+                      <span key={turnPlayerId} className="flex items-center gap-1">
                         <span className={`${isDead ? 'line-through opacity-50' : ''} ${isYou ? 'font-bold text-red-500' : 'text-gray-300'}`}>
                           {index + 1}. {isYou ? 'Você' : player.name}
                         </span>
@@ -636,7 +675,7 @@ export default function GamePage() {
               </CardContent>
             </Card>
           )}
-          {currentPlayer.role === "impostor" ? (
+          {resolvedRole === "impostor" ? (
             <Card className="bg-red-950 border-red-800 border-2">
               <CardContent className="p-8 text-center space-y-6">
                 <div className="flex justify-center">
@@ -660,7 +699,7 @@ export default function GamePage() {
                 </div>
               </CardContent>
             </Card>
-          ) : (
+          ) : resolvedRole === "citizen" ? (
             <Card className="bg-[#0a0a0a] border-gray-800">
               <CardContent className="p-8 text-center space-y-6">
                 <div className="space-y-2">
@@ -683,6 +722,18 @@ export default function GamePage() {
                     Categoria: <span className="font-semibold text-white">{gameData?.category}</span>
                   </p>
                 </div>
+              </CardContent>
+            </Card>
+          ) : (
+            <Card className="bg-[#0a0a0a] border-yellow-800 border-2">
+              <CardContent className="p-8 text-center space-y-4">
+                <h2 className="text-2xl font-bold text-yellow-500">
+                  Papel não confirmado
+                </h2>
+                <p className="text-gray-400">
+                  A palavra secreta permanece oculta até a sincronização dos papéis.
+                  Peça ao host para reiniciar se o problema persistir.
+                </p>
               </CardContent>
             </Card>
           )}

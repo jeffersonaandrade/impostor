@@ -2,12 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { doc, setDoc, updateDoc, getDoc, serverTimestamp } from "firebase/firestore";
-import { db } from "@/lib/firebase";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useGameStore } from "@/lib/store";
+import { joinRoom } from "@/app/actions/game";
 
 export default function JoinPage() {
   const params = useParams();
@@ -15,12 +14,12 @@ export default function JoinPage() {
   const roomId = params.roomId as string;
   const [playerName, setPlayerName] = useState("");
   const [isJoining, setIsJoining] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const { setRoomId, setCurrentPlayer } = useGameStore();
+  const { setRoomId } = useGameStore();
 
   useEffect(() => {
-    // Focar no input do nickname quando a página carregar
     if (inputRef.current) {
       inputRef.current.focus();
     }
@@ -30,47 +29,23 @@ export default function JoinPage() {
     if (!playerName.trim() || isJoining) return;
 
     setIsJoining(true);
+    setErrorMessage("");
     setRoomId(roomId);
 
     try {
       const playerId = `player_${Date.now()}`;
       localStorage.setItem(`player_${roomId}`, playerId);
 
-      const roomRef = doc(db, "rooms", roomId);
-      const roomSnap = await getDoc(roomRef);
+      await joinRoom(roomId, playerId, playerName.trim());
 
-      const now = Date.now();
-      
-      if (!roomSnap.exists()) {
-        // Criar sala se não existir
-        await setDoc(roomRef, {
-          id: roomId,
-          players: [{ id: playerId, name: playerName, isHost: true, lastHeartbeat: now }],
-          hostId: playerId,
-          gameStarted: false,
-          status: "waiting",
-          usedWords: [],
-          createdAt: serverTimestamp(),
-        });
-      } else {
-        // Adicionar jogador
-        const currentPlayers = roomSnap.data()?.players || [];
-        const isFirstPlayer = currentPlayers.length === 0;
-
-        await updateDoc(roomRef, {
-          players: [...currentPlayers, { id: playerId, name: playerName, isHost: isFirstPlayer, lastHeartbeat: now }],
-          hostId: isFirstPlayer ? playerId : roomSnap.data()?.hostId,
-        });
-      }
-
-      // Redirecionar imediatamente para o lobby após sucesso
       router.push(`/lobby/${roomId}`);
-      // Forçar navegação mesmo se houver algum delay
       setTimeout(() => {
         window.location.href = `/lobby/${roomId}`;
       }, 500);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Erro ao entrar na sala:", error);
+      localStorage.removeItem(`player_${roomId}`);
+      setErrorMessage(error.message || "Erro ao entrar na sala");
       setIsJoining(false);
     }
   };
@@ -111,6 +86,9 @@ export default function JoinPage() {
               className="bg-black border-gray-700 text-white placeholder:text-gray-500 focus:border-red-600"
             />
           </div>
+          {errorMessage && (
+            <p className="text-sm text-red-500 text-center">{errorMessage}</p>
+          )}
           <Button
             onClick={handleJoin}
             className="w-full bg-red-600 hover:bg-red-700 text-white"
@@ -123,4 +101,3 @@ export default function JoinPage() {
     </div>
   );
 }
-

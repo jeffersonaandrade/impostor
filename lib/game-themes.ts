@@ -2,7 +2,7 @@
 export const DEFAULT_GAME_THEMES = [
   "Natal e festas de fim de ano",
   "Comidas brasileiras",
-  "Filmes e séries famosos",
+  "Filmes e séries",
   "Personagens de desenho animado",
   "Futebol e esportes",
   "Viagens e lugares icônicos",

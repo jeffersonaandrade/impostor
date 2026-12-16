@@ -5,8 +5,30 @@ import { doc, updateDoc, getDoc, runTransaction } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { generateSecretWord } from "@/lib/groq";
 import { resolveGameTheme } from "@/lib/game-themes";
+import {
+  applyRolesToPlayers,
+  buildTurnOrder,
+  selectImpostorIds,
+  validateImpostorAssignment,
+} from "@/lib/role-assignment";
+import {
+  countAliveImpostors,
+  isImpostorPlayer,
+} from "@/lib/player-roles";
 
-export async function startGame(roomId: string, theme: string, numImpostors: number = 1, maxGuesses: number = 1) {
+function newRoundId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `round_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export async function startGame(
+  roomId: string,
+  theme: string,
+  numImpostors: number = 1,
+  maxGuesses: number = 1
+) {
   try {
     const { theme: gameTheme } = resolveGameTheme(theme);
     const roomRef = doc(db, "rooms", roomId);
@@ -18,64 +40,63 @@ export async function startGame(roomId: string, theme: string, numImpostors: num
 
     const roomData = roomSnap.data();
     const players = roomData?.players || [];
-    
-    // Validação de segurança: mínimo de 3 jogadores
+
     if (players.length < 3) {
       throw new Error("É necessário ter no mínimo 3 jogadores para iniciar.");
     }
 
-    // Validação: não permitir mais impostores do que jogadores - 1
     const maxImpostors = players.length - 1;
     if (numImpostors > maxImpostors) {
-      throw new Error(`Máximo de ${maxImpostors} impostor${maxImpostors > 1 ? 'es' : ''} permitido${maxImpostors > 1 ? 's' : ''} para ${players.length} jogador${players.length > 1 ? 'es' : ''}`);
+      throw new Error(
+        `Máximo de ${maxImpostors} impostor${maxImpostors > 1 ? "es" : ""} permitido${maxImpostors > 1 ? "s" : ""} para ${players.length} jogador${players.length > 1 ? "es" : ""}`
+      );
     }
 
     if (numImpostors < 1) {
       throw new Error("Deve haver pelo menos 1 impostor");
     }
 
-    // Rate Limiting: Verificar se passou menos de 10 segundos desde o último jogo
+    if (roomData?.gameStarted === true || roomData?.status === "playing" || roomData?.status === "voting") {
+      throw new Error("A partida já foi iniciada.");
+    }
+
     const lastGameStartedAt = roomData?.lastGameStartedAt;
     if (lastGameStartedAt) {
       const lastStartTime = new Date(lastGameStartedAt).getTime();
-      const now = Date.now();
-      const timeDiff = (now - lastStartTime) / 1000; // diferença em segundos
-
+      const timeDiff = (Date.now() - lastStartTime) / 1000;
       if (timeDiff < 10) {
         const remainingSeconds = Math.ceil(10 - timeDiff);
-        throw new Error(`Aguarde ${remainingSeconds} segundo${remainingSeconds > 1 ? 's' : ''} para iniciar uma nova rodada.`);
+        throw new Error(
+          `Aguarde ${remainingSeconds} segundo${remainingSeconds > 1 ? "s" : ""} para iniciar uma nova rodada.`
+        );
       }
     }
 
-    // Ler palavras já usadas nesta sala
-    let usedWords = roomData?.usedWords || [];
-    
-    // Deck Reset: Se já usamos muitas palavras (50+), limpar o histórico
-    // Isso permite que o tema seja reutilizado sem ficar sem opções
+    let usedWords: string[] = roomData?.usedWords || [];
     if (usedWords.length > 50) {
-      console.log(`[DECK RESET] Limpando histórico de palavras usadas (${usedWords.length} palavras).`);
+      console.log(
+        `[DECK RESET] Limpando histórico de palavras usadas (${usedWords.length} palavras).`
+      );
       usedWords = [];
     }
 
-    // Gerar palavra secreta usando Groq (evitando palavras já usadas)
-    // Tentar até 3 vezes para garantir que não repita
+    // ========== FASE A: Groq FORA da transação ==========
     let secret_word: string;
     let category: string;
     let attempts = 0;
     const maxAttempts = 3;
-    
+
     do {
       const result = await generateSecretWord(gameTheme, usedWords);
       secret_word = result.secret_word;
       category = result.category;
       attempts++;
-      
-      // Se a palavra já foi usada, tentar novamente
+
       if (usedWords.includes(secret_word)) {
-        console.log(`[WORD VALIDATION] Palavra "${secret_word}" já foi usada. Tentativa ${attempts}/${maxAttempts}.`);
+        console.log(
+          `[WORD VALIDATION] Palavra "${secret_word}" já foi usada. Tentativa ${attempts}/${maxAttempts}.`
+        );
         if (attempts >= maxAttempts) {
-          // Se esgotou tentativas, limpar histórico e tentar uma última vez
-          console.log(`[WORD VALIDATION] Esgotadas tentativas. Limpando histórico e tentando novamente.`);
           usedWords = [];
           const finalResult = await generateSecretWord(gameTheme, []);
           secret_word = finalResult.secret_word;
@@ -83,147 +104,100 @@ export async function startGame(roomId: string, theme: string, numImpostors: num
           break;
         }
       } else {
-        // Palavra válida encontrada
         break;
       }
     } while (attempts < maxAttempts);
 
-    // ============================================
-    // LÓGICA DE ATRIBUIÇÃO DE PAPÉIS (ROLE ASSIGNMENT)
-    // ============================================
-    
-    // a) Validação da Sala (já feita acima)
-    const totalPlayers = players.length;
-    
-    // b) Sorteio da Palavra (já feito acima - secret_word e category)
-    
-    // c) Sorteio do(s) Impostor(es) ID(s) - Smart Shuffle
-    const lastImpostorIds = roomData?.lastImpostorIds || [];
-    
-    // Criar array de IDs de jogadores candidatos a impostor
-    const candidateIds = players.map((p: any) => p.id);
-    
-    // Selecionar impostores evitando repetição da última partida
-    let selectedImpostorIds: string[] = [];
-    let rerollAttempts = 0;
-    const maxRerollAttempts = 10;
-    
-    do {
-      // Criar cópia dos candidatos e embaralhar
-      const shuffledCandidates = [...candidateIds];
-      for (let i = shuffledCandidates.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [shuffledCandidates[i], shuffledCandidates[j]] = [shuffledCandidates[j], shuffledCandidates[i]];
+    // ========== FASE B: transação — releitura + sorteio + anti double-start ==========
+    await runTransaction(db, async (transaction) => {
+      const freshSnap = await transaction.get(roomRef);
+      if (!freshSnap.exists()) {
+        throw new Error("Sala não encontrada");
       }
-      
-      // Selecionar os primeiros N como impostores
-      selectedImpostorIds = shuffledCandidates.slice(0, numImpostors);
-      
-      // Verificar se há sobreposição com última partida
-      const hasOverlap = lastImpostorIds.length > 0 && 
-                         selectedImpostorIds.some((id: string) => lastImpostorIds.includes(id)) &&
-                         selectedImpostorIds.length < totalPlayers;
-      
-      if (hasOverlap && rerollAttempts < maxRerollAttempts) {
-        rerollAttempts++;
-        console.log(`[SMART SHUFFLE] Reroll ${rerollAttempts}/${maxRerollAttempts}: Impostor anterior detectado. Reembaralhando...`);
-      } else {
-        if (rerollAttempts > 0) {
-          console.log(`[SMART SHUFFLE] Sucesso após ${rerollAttempts} reroll(s).`);
-        }
-        break;
-      }
-    } while (rerollAttempts < maxRerollAttempts);
-    
-    // Debug: Log do(s) impostor(es) selecionado(s)
-    console.log(`[ROLE ASSIGNMENT] Impostor(es) selecionado(s): ${selectedImpostorIds.join(", ")}`);
-    
-    // d) Mapeamento dos Jogadores - EXPLÍCITO E À PROVA DE FALHAS
-    const now = Date.now();
-    const updatedPlayers = players.map((player: any) => {
-      const isImpostor = selectedImpostorIds.includes(player.id); // Comparação direta
-      
-      return {
-        ...player,
-        role: isImpostor ? 'impostor' : 'citizen', // Força o papel explicitamente
-        lastHeartbeat: now, // Reset para evitar kick inicial
-      };
-    });
-    
-    // Validação final: garantir que temos exatamente numImpostors
-    const impostorCount = updatedPlayers.filter((p: any) => p.role === 'impostor').length;
-    if (impostorCount !== numImpostors) {
-      console.error(`[ROLE ASSIGNMENT] ERRO: Esperado ${numImpostors} impostor(es), encontrado ${impostorCount}`);
-      throw new Error(`Falha crítica na atribuição de papéis. Esperado: ${numImpostors}, Gerado: ${impostorCount}`);
-    }
-    
-    console.log(`[ROLE ASSIGNMENT] Jogadores: ${totalPlayers}, Impostores: ${impostorCount} ✅`);
-    
-    // e) Definição da Ordem de Fala (turnOrder)
-    const turnOrder = [...updatedPlayers];
-    // Embaralhar usando Fisher-Yates
-    for (let i = turnOrder.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [turnOrder[i], turnOrder[j]] = [turnOrder[j], turnOrder[i]];
-    }
-    
-    // Smart Shuffle de Turno: Garantir que o mesmo jogador não comece consecutivamente
-    const lastStarterId = roomData?.lastStarterId;
-    if (lastStarterId && turnOrder.length > 1 && turnOrder[0].id === lastStarterId) {
-      const firstPlayer = turnOrder.shift();
-      if (firstPlayer) {
-        turnOrder.push(firstPlayer);
-      }
-      console.log(`[TURN ORDER] Jogador ${lastStarterId} estava no início. Movido para o final.`);
-    }
-    
-    const turnOrderIds = turnOrder.map((p: any) => p.id);
-    const newStarterId = turnOrderIds[0];
-    
-    // Adicionar a nova palavra ao array de palavras usadas
-    const updatedUsedWords = [...usedWords, secret_word];
-    
-    // Extrair IDs dos novos impostores para o próximo Smart Shuffle
-    const newImpostorIds = selectedImpostorIds;
 
-    // Atualizar sala com dados do jogo
-    await updateDoc(roomRef, {
-      gameStarted: true,
-      status: "playing",
-      theme: gameTheme,
-      secretWord: secret_word,
-      category,
-      numImpostors,
-      maxGuesses,
-      wrongGuesses: 0,
-      deadPlayerIds: [],
-      voteRequests: [],
-      votes: {},
-      winner: null,
-      players: updatedPlayers,
-      usedWords: updatedUsedWords,
-      lastImpostorIds: newImpostorIds, // Salvar para evitar repetição na próxima partida
-      turnOrder: turnOrderIds, // Ordem de fala embaralhada
-      lastStarterId: newStarterId, // Salvar quem começou esta rodada para próxima partida
-      startedAt: new Date().toISOString(),
-      lastGameStartedAt: new Date().toISOString(),
+      const fresh = freshSnap.data();
+      const freshPlayers: Array<{ id: string; name: string; [key: string]: unknown }> =
+        fresh?.players || [];
+
+      if (fresh.gameStarted === true || fresh.status !== "waiting") {
+        throw new Error("A partida já foi iniciada.");
+      }
+
+      if (freshPlayers.length < 3) {
+        throw new Error("É necessário ter no mínimo 3 jogadores para iniciar.");
+      }
+
+      const freshMax = freshPlayers.length - 1;
+      if (numImpostors > freshMax) {
+        throw new Error(
+          `Máximo de ${freshMax} impostor${freshMax > 1 ? "es" : ""} permitido${freshMax > 1 ? "s" : ""} para ${freshPlayers.length} jogador${freshPlayers.length > 1 ? "es" : ""}`
+        );
+      }
+
+      const playerIds = freshPlayers.map((p) => p.id);
+      const lastImpostorIds: string[] = fresh?.lastImpostorIds || [];
+      const impostorIds = selectImpostorIds(playerIds, numImpostors, lastImpostorIds);
+      validateImpostorAssignment(impostorIds, numImpostors, playerIds);
+
+      const now = Date.now();
+      const updatedPlayers = applyRolesToPlayers(freshPlayers, impostorIds, {
+        lastHeartbeat: now,
+      });
+
+      const roleCount = updatedPlayers.filter((p) => p.role === "impostor").length;
+      if (roleCount !== numImpostors) {
+        throw new Error(
+          `Falha crítica na atribuição de papéis. Esperado: ${numImpostors}, Gerado: ${roleCount}`
+        );
+      }
+
+      console.log(
+        `[ROLE ASSIGNMENT] Jogadores: ${freshPlayers.length}, Impostores: ${roleCount} (${impostorIds.join(", ")})`
+      );
+
+      const turnOrderIds = buildTurnOrder(playerIds, fresh?.lastStarterId);
+      const roundId = newRoundId();
+      let commitUsedWords: string[] = fresh?.usedWords || [];
+      if (commitUsedWords.length > 50) commitUsedWords = [];
+      const updatedUsedWords = [...commitUsedWords, secret_word];
+
+      transaction.update(roomRef, {
+        gameStarted: true,
+        status: "playing",
+        roundId,
+        theme: gameTheme,
+        secretWord: secret_word,
+        category,
+        numImpostors,
+        maxGuesses,
+        wrongGuesses: 0,
+        deadPlayerIds: [],
+        voteRequests: [],
+        votes: {},
+        winner: null,
+        lastEliminationMessage: null,
+        players: updatedPlayers,
+        impostorIds,
+        usedWords: updatedUsedWords,
+        lastImpostorIds: impostorIds,
+        turnOrder: turnOrderIds,
+        lastStarterId: turnOrderIds[0],
+        startedAt: new Date().toISOString(),
+        lastGameStartedAt: new Date().toISOString(),
+      });
     });
   } catch (error) {
     console.error("Erro ao iniciar jogo:", error);
     throw error;
   }
 
-  // REDIRECT FORA DO TRY/CATCH - crítico para funcionar corretamente
-  // O redirect lança um erro especial que o Next.js captura para navegação
-  // Se estiver dentro do try/catch, será tratado como erro comum
   redirect(`/game/${roomId}`);
 }
 
 export async function removePlayer(roomId: string, playerIdToRemove: string) {
   try {
     const roomRef = doc(db, "rooms", roomId);
-    
-    // Usar transaction para garantir consistência
+
     await runTransaction(db, async (transaction) => {
       const roomSnap = await transaction.get(roomRef);
 
@@ -233,64 +207,60 @@ export async function removePlayer(roomId: string, playerIdToRemove: string) {
 
       const roomData = roomSnap.data();
       const players = roomData?.players || [];
-      
-      // Encontrar o jogador a ser removido
+
       const playerToRemove = players.find((p: any) => p.id === playerIdToRemove);
       if (!playerToRemove) {
         throw new Error("Jogador não encontrado na sala");
       }
-      
-      // 1. Filtrar o jogador a ser removido
-      const novosJogadores = players.filter((player: any) => player.id !== playerIdToRemove);
-      
-      // Verificar se o jogo está em andamento e se o jogador removido era o último impostor
+
+      // Preservar todos os campos dos jogadores restantes (incluindo role)
+      const novosJogadores = players.filter(
+        (player: any) => player.id !== playerIdToRemove
+      );
+
       const gameStatus = roomData?.status;
       const isGameActive = gameStatus === "playing" || gameStatus === "voting";
-      
-      let updateData: any = {
+
+      let updateData: Record<string, unknown> = {
         players: novosJogadores,
       };
-      
-      if (isGameActive && playerToRemove.role === "impostor") {
-        // Verificar quantos impostores ainda estão vivos
-        const aliveImpostors = novosJogadores.filter((p: any) => {
-          const isImpostor = p.role === "impostor";
-          const isDead = (roomData?.deadPlayerIds || []).includes(p.id);
-          return isImpostor && !isDead;
+
+      if (isGameActive && isImpostorPlayer(playerIdToRemove, roomData)) {
+        const deadPlayerIds = [
+          ...(roomData?.deadPlayerIds || []),
+          playerIdToRemove,
+        ];
+        const aliveLeft = countAliveImpostors({
+          ...roomData,
+          deadPlayerIds,
         });
-        
-        // Se não há mais impostores vivos, cidadãos vencem
-        if (aliveImpostors.length === 0) {
+
+        if (aliveLeft === 0) {
           updateData.status = "finished";
           updateData.winner = "citizens";
-          updateData.deadPlayerIds = [...(roomData?.deadPlayerIds || []), playerIdToRemove];
+          updateData.deadPlayerIds = deadPlayerIds;
         }
       }
 
-      // 2. Verificação de Sala Vazia (CRÍTICO)
       if (novosJogadores.length === 0) {
-        // Sala vazia: deletar o documento inteiro
         transaction.delete(roomRef);
-        console.log(`[CLEANUP] Sala ${roomId} deletada automaticamente (sem jogadores)`);
-        return; // Não fazer update
+        console.log(
+          `[CLEANUP] Sala ${roomId} deletada automaticamente (sem jogadores)`
+        );
+        return;
       }
 
-      // 3. Caso Sobrem Jogadores: atualizar normalmente
       let hostId = roomData?.hostId;
-      
-      // Se o jogador removido era o Host, passar liderança para o primeiro jogador restante
       if (hostId === playerIdToRemove) {
         hostId = novosJogadores[0].id;
-        // Atualizar o flag isHost nos jogadores
         novosJogadores.forEach((player: any, index: number) => {
           player.isHost = index === 0;
         });
       }
 
-      // Atualizar sala removendo o jogador (mesclar updateData com hostId)
       transaction.update(roomRef, {
         ...updateData,
-        players: updateData.players || novosJogadores,
+        players: novosJogadores,
         hostId: hostId || roomData?.hostId,
       });
     });
@@ -305,41 +275,41 @@ export async function removePlayer(roomId: string, playerIdToRemove: string) {
 export async function resetGame(roomId: string) {
   try {
     const roomRef = doc(db, "rooms", roomId);
-    const roomSnap = await getDoc(roomRef);
 
-    if (!roomSnap.exists()) {
-      throw new Error("Sala não encontrada");
-    }
+    await runTransaction(db, async (transaction) => {
+      const roomSnap = await transaction.get(roomRef);
+      if (!roomSnap.exists()) {
+        throw new Error("Sala não encontrada");
+      }
 
-    const roomData = roomSnap.data();
-    const players = roomData?.players || [];
+      const roomData = roomSnap.data();
+      const players = roomData?.players || [];
 
-    // Remover roles dos jogadores, mas manter os jogadores na sala
-    const playersWithoutRoles = players.map((player: any) => {
-      const { role, ...playerWithoutRole } = player;
-      return playerWithoutRole;
-    });
+      const playersWithoutRoles = players.map((player: any) => {
+        const { role, ...playerWithoutRole } = player;
+        return playerWithoutRole;
+      });
 
-    // Resetar o jogo: limpar dados do jogo e voltar para waiting
-    // NOTA: NÃO limpamos lastImpostorIds e usedWords aqui para manter a memória entre partidas
-    await updateDoc(roomRef, {
-      gameStarted: false,
-      status: "waiting",
-      theme: null,
-      secretWord: null,
-      category: null,
-      players: playersWithoutRoles,
-      startedAt: null,
-      // Limpar campos de votação e jogo
-      deadPlayerIds: [],
-      wrongGuesses: 0,
-      voteRequests: [],
-      votes: {},
-      winner: null,
-      lastEliminationMessage: null,
-      numImpostors: null,
-      maxGuesses: null,
-      // lastImpostorIds e usedWords são mantidos para Smart Shuffle
+      transaction.update(roomRef, {
+        gameStarted: false,
+        status: "waiting",
+        roundId: null,
+        impostorIds: null,
+        theme: null,
+        secretWord: null,
+        category: null,
+        players: playersWithoutRoles,
+        startedAt: null,
+        deadPlayerIds: [],
+        wrongGuesses: 0,
+        voteRequests: [],
+        votes: {},
+        winner: null,
+        lastEliminationMessage: null,
+        numImpostors: null,
+        maxGuesses: null,
+        turnOrder: null,
+      });
     });
 
     return { success: true };
@@ -350,45 +320,135 @@ export async function resetGame(roomId: string) {
 }
 
 /**
- * Sistema de Heartbeat - Apenas registra presença (sem auto-kick)
- * @param roomId - ID da sala
- * @param playerId - ID do jogador
+ * Heartbeat com transação: só atualiza lastHeartbeat no snapshot fresco,
+ * preservando role e demais campos. Opcionalmente valida roundId.
  */
-export async function sendHeartbeat(roomId: string, playerId: string) {
+export async function sendHeartbeat(
+  roomId: string,
+  playerId: string,
+  roundId?: string | null
+) {
   try {
     const roomRef = doc(db, "rooms", roomId);
-    const roomSnap = await getDoc(roomRef);
 
-    if (!roomSnap.exists()) {
-      return { success: false, error: "Sala não encontrada" };
-    }
+    const result = await runTransaction(db, async (transaction) => {
+      const roomSnap = await transaction.get(roomRef);
 
-    const roomData = roomSnap.data();
-    const players = roomData?.players || [];
-    
-    // Encontrar o jogador e atualizar seu heartbeat
-    const playerIndex = players.findIndex((p: any) => p.id === playerId);
-    
-    if (playerIndex === -1) {
-      return { success: false, error: "Jogador não encontrado na sala" };
-    }
+      if (!roomSnap.exists()) {
+        return { success: false as const, error: "Sala não encontrada" };
+      }
 
-    const now = Date.now();
-    const updatedPlayers = [...players];
-    updatedPlayers[playerIndex] = {
-      ...updatedPlayers[playerIndex],
-      lastHeartbeat: now,
-    };
+      const roomData = roomSnap.data();
 
-    // Apenas atualizar o heartbeat, sem remover jogadores ou abortar jogo
-    await updateDoc(roomRef, {
-      players: updatedPlayers,
+      // Write atrasado de rodada anterior: ignorar
+      if (
+        roundId &&
+        roomData?.roundId &&
+        roomData.roundId !== roundId
+      ) {
+        return { success: false as const, error: "roundId desatualizado" };
+      }
+
+      const players = roomData?.players || [];
+      const playerIndex = players.findIndex((p: any) => p.id === playerId);
+
+      if (playerIndex === -1) {
+        return {
+          success: false as const,
+          error: "Jogador não encontrado na sala",
+        };
+      }
+
+      const now = Date.now();
+      const updatedPlayers = players.map((p: any, i: number) =>
+        i === playerIndex ? { ...p, lastHeartbeat: now } : p
+      );
+
+      transaction.update(roomRef, {
+        players: updatedPlayers,
+      });
+
+      return { success: true as const };
     });
 
-    return { success: true };
+    return result;
   } catch (error) {
     console.error("Erro ao enviar heartbeat:", error);
     throw error;
   }
 }
 
+/**
+ * Entrada na sala com transação — só permite join se status === waiting.
+ */
+export async function joinRoom(
+  roomId: string,
+  playerId: string,
+  playerName: string
+) {
+  try {
+    const roomRef = doc(db, "rooms", roomId);
+    const now = Date.now();
+
+    const result = await runTransaction(db, async (transaction) => {
+      const roomSnap = await transaction.get(roomRef);
+
+      if (!roomSnap.exists()) {
+        transaction.set(roomRef, {
+          id: roomId,
+          players: [
+            {
+              id: playerId,
+              name: playerName,
+              isHost: true,
+              lastHeartbeat: now,
+            },
+          ],
+          hostId: playerId,
+          gameStarted: false,
+          status: "waiting",
+          roundId: null,
+          impostorIds: null,
+          usedWords: [],
+          createdAt: new Date().toISOString(),
+        });
+        return { success: true as const, isHost: true };
+      }
+
+      const roomData = roomSnap.data();
+      const status = roomData?.status ?? "waiting";
+
+      if (status !== "waiting" || roomData?.gameStarted === true) {
+        throw new Error("A partida já começou. Não é possível entrar agora.");
+      }
+
+      const currentPlayers: any[] = roomData?.players || [];
+      if (currentPlayers.some((p) => p.id === playerId)) {
+        return {
+          success: true as const,
+          isHost: roomData?.hostId === playerId,
+        };
+      }
+
+      const isFirstPlayer = currentPlayers.length === 0;
+      const newPlayer = {
+        id: playerId,
+        name: playerName,
+        isHost: isFirstPlayer,
+        lastHeartbeat: now,
+      };
+
+      transaction.update(roomRef, {
+        players: [...currentPlayers, newPlayer],
+        hostId: isFirstPlayer ? playerId : roomData?.hostId,
+      });
+
+      return { success: true as const, isHost: isFirstPlayer };
+    });
+
+    return result;
+  } catch (error) {
+    console.error("Erro ao entrar na sala:", error);
+    throw error;
+  }
+}

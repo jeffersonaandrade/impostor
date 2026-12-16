@@ -203,11 +203,14 @@ O jogo implementa um sistema inteligente para evitar repetições:
 
 - **Rate Limiting**: Cooldown de 10 segundos entre partidas (anti-spam de IA)
 - **Validação de Mínimo**: Não permite iniciar com menos de 3 jogadores
-- **Validação de Impostores**: Não permite mais impostores do que jogadores - 1
+- **Validação de Impostores**: Exatamente N impostores na inicialização (`impostorIds` + transação); anti clique duplo
+- **Race-safe**: Heartbeat e join usam transação; `roundId` invalida writes atrasados
+- **UI**: Papel `null` não revela palavra secreta (nunca assume cidadão)
 - **Limpeza Automática**: Salas vazias são deletadas automaticamente
 - **Transferência de Host**: Se o host sair, o primeiro jogador restante vira host
 - **Sessão Persistente**: localStorage mantém sessão do jogador
 - **Validação de Reentrada**: Sistema detecta se jogador foi removido e redireciona
+- **Privacidade (Fase 2)**: ver [docs/security-roles-phase2.md](docs/security-roles-phase2.md) e [firestore.rules](firestore.rules)
 
 ### **Sistema de IA (Groq)**
 
@@ -422,6 +425,8 @@ O jogo utiliza a **Groq API** com **seleção automática de modelo** (lista `/m
 
 - ✅ Mínimo de 3 jogadores para iniciar
 - ✅ Máximo de impostores = jogadores - 1
+- ✅ `impostorIds.length === numImpostors` com IDs únicos na sala (transação)
+- ✅ Status `waiting` obrigatório para iniciar (impede sorteios duplicados)
 - ✅ Rate limiting de 10 segundos entre partidas
 - ✅ Validação de sessão (jogador removido = redirecionamento)
 - ✅ Validação de votação (jogadores vivos apenas)

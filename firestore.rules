@@ -1,0 +1,29 @@
+rules_version = '2';
+
+// Fase 1 (atual): o cliente ainda lê rooms/{roomId} inteiro (inclui secretWord).
+// Estas regras são o esqueleto mínimo para a Fase 2 — dados privados e papéis.
+// Enquanto a app usar o SDK cliente no browser com a chave pública, o documento
+// da sala continua sensível. Migre secretWord/impostorIds para private/game e
+// roles/{playerId} antes de restringir a leitura pública.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /rooms/{roomId} {
+      // Fase 1: leitura pública da sala (necessário para onSnapshot atual).
+      // Fase 2: restringir a campos públicos ou usar Admin SDK nas Server Actions.
+      allow read: if true;
+      allow write: if true; // Escritas críticas já passam por Server Actions; endurecer na Fase 2.
+
+      match /private/{docId} {
+        // secretWord, impostorIds — somente backend (Admin SDK) deve ler/escrever.
+        allow read, write: if false;
+      }
+
+      match /roles/{playerId} {
+        // Cada jogador só lê o próprio papel (requer Auth com uid == playerId na Fase 2).
+        allow read: if request.auth != null && request.auth.uid == playerId;
+        allow write: if false;
+      }
+    }
+  }
+}
